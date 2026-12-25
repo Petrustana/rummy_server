@@ -67,6 +67,7 @@ class PlayerState:
     round_score: int = 0
     total_score: int = 0
     connected: bool = True
+    abandoned: bool = False
     turns_completed: int = 0
     table_points: int = 0
     has_initial_atu_twin: bool = False
@@ -82,6 +83,7 @@ class PlayerState:
             "has_melded": self.has_melded,
             "round_score": self.round_score,
             "total_score": self.total_score,
+            "abandoned": self.abandoned,
             "turns_completed": self.turns_completed,
             "table_points": self.table_points,
             "has_initial_atu_twin": self.has_initial_atu_twin,
@@ -100,6 +102,7 @@ class PlayerState:
             round_score=int(d.get("round_score", 0)),
             total_score=int(d.get("total_score", 0)),
             connected=False,
+            abandoned=bool(d.get("abandoned", False)),
             turns_completed=int(d.get("turns_completed", 0)),
             table_points=int(d.get("table_points", 0)),
             has_initial_atu_twin=bool(d.get("has_initial_atu_twin", False)),
@@ -231,6 +234,7 @@ class RummyGameEngine:
         self.discard_pile: List[Tile] = []
         self.table_melds: List[TableMeld] = []
         self.scored_joker_ids: set = set()
+        self.locked_joker_ids: set = set()
         self.current_turn_idx: int = 0
         self.turn_phase: str = "DRAW"
         self.winner_id: Optional[str] = None
@@ -246,6 +250,15 @@ class RummyGameEngine:
         self.break_snapshot: Optional[dict] = None
         self.start_new_round()
 
+    def active_players(self) -> List[PlayerState]:
+        return [p for p in self.players if not p.abandoned]
+
+    def prune_abandoned_players(self) -> List[str]:
+        self.players = [p for p in self.players if not p.abandoned]
+        for idx, p in enumerate(self.players):
+            p.seat = idx
+        return [p.player_id for p in self.players]
+
     def to_snapshot(self) -> dict:
         snap_break = None
         if self.break_snapshot is not None:
@@ -259,6 +272,7 @@ class RummyGameEngine:
                 "table_melds": [m.to_dict() for m in bs["table_melds"]],
                 "meld_seq": int(bs["meld_seq"]),
                 "scored_joker_ids": sorted(int(x) for x in bs["scored_joker_ids"]),
+                "locked_joker_ids": sorted(int(x) for x in bs.get("locked_joker_ids", ())),
             }
         return {
             "room_id": self.room_id,
@@ -270,6 +284,7 @@ class RummyGameEngine:
             "discard_pile": [t.to_dict() for t in self.discard_pile],
             "table_melds": [m.to_dict() for m in self.table_melds],
             "scored_joker_ids": sorted(int(x) for x in self.scored_joker_ids),
+            "locked_joker_ids": sorted(int(x) for x in self.locked_joker_ids),
             "current_turn_idx": self.current_turn_idx,
             "turn_phase": self.turn_phase,
             "winner_id": self.winner_id,
@@ -297,6 +312,7 @@ class RummyGameEngine:
         eng.discard_pile = [Tile.from_dict(t) for t in data.get("discard_pile", [])]
         eng.table_melds = [TableMeld.from_dict(m) for m in data.get("table_melds", [])]
         eng.scored_joker_ids = {int(x) for x in data.get("scored_joker_ids", [])}
+        eng.locked_joker_ids = {int(x) for x in data.get("locked_joker_ids", [])}
         eng.current_turn_idx = int(data.get("current_turn_idx", 0))
         eng.turn_phase = str(data.get("turn_phase", "DRAW"))
         eng.winner_id = data.get("winner_id")
@@ -321,6 +337,7 @@ class RummyGameEngine:
                 "table_melds": [TableMeld.from_dict(m) for m in raw_bs.get("table_melds", [])],
                 "meld_seq": int(raw_bs.get("meld_seq", 0)),
                 "scored_joker_ids": {int(x) for x in raw_bs.get("scored_joker_ids", [])},
+                "locked_joker_ids": {int(x) for x in raw_bs.get("locked_joker_ids", [])},
             }
         else:
             eng.break_snapshot = None
@@ -345,18 +362,38 @@ class RummyGameEngine:
     def _can_declare_atu(self, p: PlayerState) -> bool:
         return (
             not self.game_over
+            and not p.abandoned
             and p.has_initial_atu_twin
             and not p.atu_declared
             and p.turns_completed == 0
             and any(self._is_atu_twin(t) for t in p.hand)
         )
 
+    def _advance_to_next_active_turn(self) -> None:
+        n = len(self.players)
+        if n > 0:
+            for step in range(1, n + 1):
+                nxt = (self.current_turn_idx + step) % n
+                if not self.players[nxt].abandoned:
+                    self.current_turn_idx = nxt
+                    break
+        self.turn_phase = "DRAW"
+        self.must_use_tile_id = None
+        self.broken_tiles = []
+        self.acted_after_break = False
+        self.break_snapshot = None
+
     def start_new_round(self) -> None:
+        self.prune_abandoned_players()
+        if len(self.players) < 2:
+            raise ValueError("Sunt necesari cel putin 2 jucatori activi.")
+
         self.round_number += 1
         self.deck = create_deck()
         self.discard_pile = []
         self.table_melds = []
         self.scored_joker_ids = set()
+        self.locked_joker_ids = set()
         self.winner_id = None
         self.game_over = False
         self.game_over_reason = None
@@ -379,6 +416,7 @@ class RummyGameEngine:
             p.has_initial_atu_twin = False
             p.atu_declared = False
             p.score_detail = ""
+            p.abandoned = False
 
         # Primul jucator primeste a 15-a piesa normala
         self.players[starter_idx].hand.append(self.deck.pop())
@@ -399,6 +437,45 @@ class RummyGameEngine:
             "round": self.round_number,
         }
 
+    def remove_player(self, player_id: str, reason: str = "RESIGN") -> dict:
+        player = next((p for p in self.players if p.player_id == player_id), None)
+        if not player or player.abandoned:
+            return {"changed": False, "finished": self.game_over, "remaining": len(self.active_players())}
+
+        player.connected = False
+        if self.game_over:
+            player.abandoned = True
+            return {"changed": True, "finished": True, "remaining": len(self.active_players())}
+
+        was_their_turn = self.players[self.current_turn_idx].player_id == player_id
+        if was_their_turn and self.must_use_tile_id is not None and self.break_snapshot and self.break_snapshot.get("player_id") == player_id:
+            try:
+                self.cancel_break(player_id)
+            except ValueError:
+                self.must_use_tile_id = None
+                self.broken_tiles = []
+                self.acted_after_break = False
+                self.break_snapshot = None
+
+        player.abandoned = True
+        if player.hand:
+            self.deck.extend(player.hand)
+            player.hand = []
+            random.shuffle(self.deck)
+
+        remaining = self.active_players()
+        if len(remaining) == 1:
+            self._finish_round(winner_id=remaining[0].player_id, reason=reason, closed_with_joker=False)
+            return {"changed": True, "finished": True, "remaining": 1}
+        if len(remaining) == 0:
+            self._finish_round(winner_id=None, reason=reason, closed_with_joker=False)
+            return {"changed": True, "finished": True, "remaining": 0}
+
+        if was_their_turn:
+            self._advance_to_next_active_turn()
+        self.last_action = {"type": "PLAYER_LEFT", "player_id": player_id}
+        return {"changed": True, "finished": False, "remaining": len(remaining)}
+
     def _get_player(self, player_id: str) -> PlayerState:
         for p in self.players:
             if p.player_id == player_id:
@@ -409,7 +486,7 @@ class RummyGameEngine:
         if self.game_over:
             raise ValueError("Runda s-a incheiat.")
         current = self.players[self.current_turn_idx]
-        if current.player_id != player_id:
+        if current.player_id != player_id or current.abandoned:
             raise ValueError("Nu este tura ta.")
         if self.turn_phase != required_phase:
             raise ValueError(f"Actiune invalida in faza {self.turn_phase}.")
@@ -476,6 +553,7 @@ class RummyGameEngine:
             ],
             "meld_seq": self._meld_seq,
             "scored_joker_ids": set(self.scored_joker_ids),
+            "locked_joker_ids": set(self.locked_joker_ids),
         }
         taken = self.discard_pile[idx:]
         self.discard_pile = self.discard_pile[:idx]
@@ -487,7 +565,7 @@ class RummyGameEngine:
         self.last_action = {
             "type": "DRAW_DISCARD",
             "player_id": player_id,
-            "tile": taken[0].to_dict(),
+            "tile": self._serialize_tile(taken[0]),
             "count": len(taken),
         }
         return self.last_action
@@ -507,6 +585,7 @@ class RummyGameEngine:
         ]
         self._meld_seq = int(snap["meld_seq"])
         self.scored_joker_ids = set(snap["scored_joker_ids"])
+        self.locked_joker_ids = set(snap.get("locked_joker_ids", ()))
         self.must_use_tile_id = None
         self.broken_tiles = []
         self.acted_after_break = False
@@ -589,7 +668,7 @@ class RummyGameEngine:
             self.broken_tiles = []
             self.break_snapshot = None
         self.acted_after_break = True
-        self.last_action = {"type": "LAYOFF", "player_id": player_id, "meld_id": meld_id, "tiles": [t.to_dict() for t in add_tiles]}
+        self.last_action = {"type": "LAYOFF", "player_id": player_id, "meld_id": meld_id, "tiles": [self._serialize_tile(t) for t in add_tiles]}
         if len(player.hand) == 0:
             self._finish_round(winner_id=player_id, reason="NORMAL", closed_with_joker=False)
         return self.last_action
@@ -601,27 +680,41 @@ class RummyGameEngine:
         target = next((m for m in self.table_melds if m.meld_id == meld_id), None)
         if not target:
             raise ValueError("Formatia nu exista pe masa.")
-        joker_tile = next((t for t in target.tiles if t.is_joker), None)
-        if not joker_tile:
+        jokers = [t for t in target.tiles if t.is_joker]
+        if not jokers:
             raise ValueError("Aceasta formatie nu contine niciun Joker.")
+        unlocked_jokers = [t for t in jokers if t.id not in self.locked_joker_ids]
+        if not unlocked_jokers:
+            raise ValueError("Acest Joker a fost deja schimbat o data si este blocat.")
         replacement = self._extract_tiles(player, [tile_id])[0]
         if replacement.is_joker:
             raise ValueError("Nu poti inlocui un Joker cu alt Joker.")
-        candidate = [replacement if t.id == joker_tile.id else t for t in target.tiles]
-        mtype, _, ordered = validate_meld(candidate)
-        if mtype != target.meld_type:
-            raise ValueError("Piesa selectata nu poate inlocui Jokerul din aceasta formatie.")
-        self._add_table_score(player, [replacement])
 
-        target.tiles = ordered
+        chosen_joker: Optional[Tile] = None
+        chosen_ordered: Optional[List[Tile]] = None
+        for jk in unlocked_jokers:
+            candidate = [replacement if t.id == jk.id else t for t in target.tiles]
+            mtype, _, ordered = validate_meld(candidate)
+            if mtype == target.meld_type:
+                chosen_joker = jk
+                chosen_ordered = ordered
+                break
+
+        if not chosen_joker or chosen_ordered is None:
+            raise ValueError("Piesa selectata nu poate inlocui Jokerul din aceasta formatie.")
+
+        self._add_table_score(player, [replacement])
+        self.locked_joker_ids.add(chosen_joker.id)
+
+        target.tiles = chosen_ordered
         player.hand = [t for t in player.hand if t.id != tile_id]
-        player.hand.append(joker_tile)
+        player.hand.append(chosen_joker)
         if self.must_use_tile_id == tile_id:
             self.must_use_tile_id = None
             self.broken_tiles = []
             self.break_snapshot = None
         self.acted_after_break = True
-        self.last_action = {"type": "REPLACE_JOKER", "player_id": player_id, "meld_id": meld_id, "tile": replacement.to_dict()}
+        self.last_action = {"type": "REPLACE_JOKER", "player_id": player_id, "meld_id": meld_id, "tile": self._serialize_tile(replacement)}
         return self.last_action
 
     def discard_tile(self, player_id: str, tile_id: int) -> dict:
@@ -631,17 +724,12 @@ class RummyGameEngine:
         tile = self._extract_tiles(player, [tile_id])[0]
         player.hand = [t for t in player.hand if t.id != tile_id]
         self.discard_pile.append(tile)
-        self.last_action = {"type": "DISCARD", "player_id": player_id, "tile": tile.to_dict()}
+        self.last_action = {"type": "DISCARD", "player_id": player_id, "tile": self._serialize_tile(tile)}
         if len(player.hand) == 0:
             self._finish_round(winner_id=player_id, reason="NORMAL", closed_with_joker=tile.is_joker)
         else:
             player.turns_completed += 1
-            self.current_turn_idx = (self.current_turn_idx + 1) % len(self.players)
-            self.turn_phase = "DRAW"
-            self.must_use_tile_id = None
-            self.broken_tiles = []
-            self.acted_after_break = False
-            self.break_snapshot = None
+            self._advance_to_next_active_turn()
         return self.last_action
 
     def _finish_round(self, winner_id: Optional[str], reason: str, closed_with_joker: bool = False) -> None:
@@ -654,13 +742,15 @@ class RummyGameEngine:
 
         for p in self.players:
             atu_b = 50 if p.atu_declared else 0
-            if not p.has_melded:
-                if winner_id == p.player_id and reason in ("FORFEIT", "RESIGN"):
-                    raw = p.table_points + atu_b
-                    detail = f"Abandon adversar (+{raw})"
-                else:
-                    raw = -100 + atu_b
-                    detail = "Neetalat -100 + Atu 50" if atu_b else "Neetalat -100"
+            if p.abandoned:
+                raw = -100
+                detail = "Abandon -100"
+            elif winner_id == p.player_id and reason in ("FORFEIT", "RESIGN"):
+                raw = p.table_points + atu_b
+                detail = f"Abandon adversar (+{raw})"
+            elif not p.has_melded:
+                raw = -100 + atu_b
+                detail = "Neetalat -100 + Atu 50" if atu_b else "Neetalat -100"
             else:
                 hand_pen = sum(_score_tile_value(t) for t in p.hand)
                 close_b = 50 if (winner_id == p.player_id and reason == "NORMAL") else 0
@@ -684,6 +774,13 @@ class RummyGameEngine:
             p.total_score += final_pts
             p.score_detail = detail
 
+    def _serialize_tile(self, tile: Tile) -> dict:
+        d = tile.to_dict()
+        # Joker deja schimbat o data -> marcat cu stea rosie ("R") pe APK v1.15
+        if tile.is_joker and tile.id in self.locked_joker_ids:
+            d["color"] = "R"
+        return d
+
     def serialize_for_player(self, viewer_id: str) -> dict:
         players_payload = []
         my_hand = []
@@ -691,45 +788,58 @@ class RummyGameEngine:
         for p in self.players:
             if p.player_id == viewer_id:
                 viewer_player = p
-                my_hand = [t.to_dict() for t in p.hand]
+                my_hand = [self._serialize_tile(t) for t in p.hand]
+            display_nick = f"{p.nickname} [IESIT]" if p.abandoned else p.nickname
             players_payload.append({
                 "player_id": p.player_id,
-                "nickname": p.nickname,
+                "nickname": display_nick,
                 "seat": p.seat,
                 "hand_count": len(p.hand),
                 "has_melded": p.has_melded,
                 "round_score": p.round_score,
                 "total_score": p.total_score,
-                "connected": p.connected,
+                "connected": p.connected and (not p.abandoned),
                 "turns_completed": p.turns_completed,
                 "table_points": p.table_points,
                 "atu_declared": p.atu_declared,
                 "score_detail": p.score_detail,
             })
-        top_discard = self.discard_pile[-1].to_dict() if self.discard_pile else None
-        is_viewer_turn = self.players[self.current_turn_idx].player_id == viewer_id
+        top_discard = self._serialize_tile(self.discard_pile[-1]) if self.discard_pile else None
+        current_player = self.players[self.current_turn_idx % len(self.players)] if self.players else None
+        current_pid = current_player.player_id if current_player else ""
+        is_viewer_turn = current_pid == viewer_id and not (viewer_player.abandoned if viewer_player else True)
         can_declare_atu = self._can_declare_atu(viewer_player) if viewer_player else False
         atu_twin_id = None
-        if viewer_player and viewer_player.has_initial_atu_twin:
+        if viewer_player and viewer_player.has_initial_atu_twin and not viewer_player.abandoned:
             twin = next((t for t in viewer_player.hand if self._is_atu_twin(t)), None)
             atu_twin_id = twin.id if twin else None
+
+        serialized_melds = [
+            {
+                "meld_id": m.meld_id,
+                "meld_type": m.meld_type,
+                "tiles": [self._serialize_tile(t) for t in m.tiles],
+                "owner_id": m.owner_id,
+            }
+            for m in self.table_melds
+        ]
 
         return {
             "room_id": self.room_id,
             "scoring_mode": self.scoring_mode,
             "round_number": self.round_number,
-            "current_turn_player_id": self.players[self.current_turn_idx].player_id,
+            "current_turn_player_id": current_pid,
             "turn_phase": self.turn_phase,
             "deck_count": len(self.deck),
             "top_discard": top_discard,
-            "discard_pile": [t.to_dict() for t in self.discard_pile],
+            "discard_pile": [self._serialize_tile(t) for t in self.discard_pile],
             "must_use_tile_id": self.must_use_tile_id if is_viewer_turn else None,
             "can_cancel_break": is_viewer_turn and self.must_use_tile_id is not None and self.break_snapshot is not None,
-            "atu_tile": self.atu_tile.to_dict() if self.atu_tile else None,
+            "atu_tile": self._serialize_tile(self.atu_tile) if self.atu_tile else None,
             "is_double_round": self.is_double_round,
             "can_declare_atu": can_declare_atu,
             "atu_twin_tile_id": atu_twin_id,
-            "table_melds": [m.to_dict() for m in self.table_melds],
+            "table_melds": serialized_melds,
             "players": players_payload,
             "my_hand": my_hand,
             "last_action": self.last_action,
