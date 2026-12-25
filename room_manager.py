@@ -11,7 +11,7 @@ from starlette.websockets import WebSocket
 from game_engine import RummyGameEngine
 from protocol import PersistentLeaderboard, make_msg
 
-RECONNECT_GRACE_SEC = 45
+RECONNECT_GRACE_SEC = 25
 TURN_TIMEOUT_SEC = 90
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_STATE_FILE = os.path.join(BASE_DIR, "rooms_state.json")
@@ -93,6 +93,8 @@ class RoomManager:
                 if not rd.get("started") or not eng_data:
                     continue
                 eng = RummyGameEngine.from_snapshot(eng_data)
+                if len(eng.active_players()) < 2:
+                    continue
                 lobby_players = [(str(pid), str(nick)) for pid, nick in rd.get("lobby_players", [])]
                 if not lobby_players:
                     lobby_players = [(p.player_id, p.nickname) for p in eng.players]
@@ -109,17 +111,35 @@ class RoomManager:
                 self.rooms[room.room_id] = room
                 for p in eng.players:
                     p.connected = False
-                    self.sessions[p.player_id] = PlayerSession(
-                        player_id=p.player_id,
-                        nickname=p.nickname,
-                        ws=None,
-                        room_id=room.room_id,
-                    )
+                    if not p.abandoned:
+                        self.sessions[p.player_id] = PlayerSession(
+                            player_id=p.player_id,
+                            nickname=p.nickname,
+                            ws=None,
+                            room_id=room.room_id,
+                        )
                 self.restored_count += 1
             if self.restored_count:
                 print(f"[PERSIST] Restaurate {self.restored_count} camere active din {os.path.basename(self.state_file)}")
         except Exception as exc:
             print(f"[WARN] Snapshot camere invalid/corupt ({exc}) — pornesc curat.")
+
+    def _cleanup_room(self, room_id: str) -> None:
+        room = self.rooms.pop(room_id, None)
+        if not room:
+            return
+        self._cancel_turn_watchdog(room)
+        member_ids = {pid for pid, _ in room.lobby_players}
+        if room.engine:
+            member_ids.update(p.player_id for p in room.engine.players)
+        for pid in member_ids:
+            s = self.sessions.get(pid)
+            if s and s.room_id == room_id:
+                s.room_id = None
+                if s.disconnect_task and not s.disconnect_task.done():
+                    s.disconnect_task.cancel()
+                    s.disconnect_task = None
+        self._save_state_atomic()
 
     async def attach_session(self, player_id: str, nickname: str, ws: WebSocket) -> PlayerSession:
         existing = self.sessions.get(player_id)
@@ -137,9 +157,11 @@ class RoomManager:
         if session.room_id and session.room_id in self.rooms:
             room = self.rooms[session.room_id]
             if room.started and room.engine:
-                for p in room.engine.players:
-                    if p.player_id == player_id:
-                        p.connected = True
+                player_obj = next((p for p in room.engine.players if p.player_id == player_id), None)
+                if not player_obj or player_obj.abandoned:
+                    session.room_id = None
+                    return session
+                player_obj.connected = True
                 if not room.engine.game_over and room.turn_task is None:
                     self._reset_turn_watchdog(room)
                 await self._broadcast_room(
@@ -175,15 +197,19 @@ class RoomManager:
             return
 
         if room.engine:
-            for p in room.engine.players:
-                if p.player_id == player_id:
-                    p.connected = False
+            player_obj = next((p for p in room.engine.players if p.player_id == player_id), None)
+            if not player_obj or player_obj.abandoned:
+                session.room_id = None
+                return
+            player_obj.connected = False
             await self._broadcast_room(
                 room,
                 "OPPONENT_STATUS",
                 {"player_id": player_id, "nickname": session.nickname, "connected": False, "grace_sec": RECONNECT_GRACE_SEC},
                 exclude_id=player_id,
             )
+            if session.disconnect_task and not session.disconnect_task.done():
+                session.disconnect_task.cancel()
             session.disconnect_task = asyncio.create_task(self._grace_timeout(player_id, room.room_id))
 
     async def _grace_timeout(self, player_id: str, room_id: str) -> None:
@@ -194,28 +220,37 @@ class RoomManager:
         room = self.rooms.get(room_id)
         if not room or not room.engine:
             return
-        connected_players = [p for p in room.engine.players if p.connected]
-        if room.engine.game_over:
-            if len(connected_players) == 0:
-                self._cancel_turn_watchdog(room)
-                for p in room.engine.players:
-                    s = self.sessions.get(p.player_id)
-                    if s and s.room_id == room_id:
-                        s.room_id = None
-                self.rooms.pop(room_id, None)
-                self._save_state_atomic()
+        player_obj = next((p for p in room.engine.players if p.player_id == player_id), None)
+        if not player_obj or player_obj.connected or player_obj.abandoned:
             return
-        if len(connected_players) == 1:
-            room.engine._finish_round(winner_id=connected_players[0].player_id, reason="FORFEIT")
-            await self._on_round_finished(room)
-        elif len(connected_players) == 0:
-            self._cancel_turn_watchdog(room)
-            for p in room.engine.players:
-                s = self.sessions.get(p.player_id)
-                if s and s.room_id == room_id:
-                    s.room_id = None
-            self.rooms.pop(room_id, None)
+
+        session = self.sessions.get(player_id)
+        if session and session.room_id == room_id:
+            session.room_id = None
+            session.disconnect_task = None
+        room.next_round_votes.discard(player_id)
+
+        was_game_over = room.engine.game_over
+        res = room.engine.remove_player(player_id, reason="FORFEIT")
+
+        if was_game_over:
+            if res["remaining"] < 2:
+                self._cleanup_room(room_id)
+            else:
+                await self._try_start_voted_next_round(room)
+                if room_id in self.rooms:
+                    self._save_state_atomic()
+            return
+
+        if res["finished"]:
+            if res["remaining"] == 1:
+                await self._on_round_finished(room, force_close=True)
+            else:
+                self._cleanup_room(room_id)
+        else:
             self._save_state_atomic()
+            await self._broadcast_state(room)
+            self._reset_turn_watchdog(room)
 
     async def handle_message(self, player_id: str, msg_type: str, payload: dict) -> None:
         session = self.sessions.get(player_id)
@@ -252,7 +287,10 @@ class RoomManager:
         if session.room_id and session.room_id in self.rooms:
             room = self.rooms[session.room_id]
             if room.started and room.engine:
-                if room.engine.game_over and (room.max_players != max_players or room.scoring_mode != scoring_mode):
+                player_obj = next((p for p in room.engine.players if p.player_id == session.player_id), None)
+                if not player_obj or player_obj.abandoned:
+                    session.room_id = None
+                elif room.engine.game_over and (room.max_players != max_players or room.scoring_mode != scoring_mode):
                     await self._handle_leave_room(session)
                 else:
                     await self._send(session.ws, "SYNC_STATE", room.engine.serialize_for_player(session.player_id))
@@ -311,28 +349,32 @@ class RoomManager:
                 await self._broadcast_lobby(room)
             return
 
-        if room.engine:
-            for p in room.engine.players:
-                if p.player_id == session.player_id:
-                    p.connected = False
-            connected_others = [p for p in room.engine.players if p.connected]
-            if not room.engine.game_over:
-                if len(connected_others) == 1:
-                    room.engine._finish_round(winner_id=connected_others[0].player_id, reason="RESIGN")
-                    await self._on_round_finished(room)
-                    return
-                if len(connected_others) == 0:
-                    self._cancel_turn_watchdog(room)
-                    self.rooms.pop(room_id, None)
-                    self._save_state_atomic()
-                    return
+        if not room.engine:
+            self._cleanup_room(room_id)
+            return
+
+        room.next_round_votes.discard(session.player_id)
+        was_game_over = room.engine.game_over
+        res = room.engine.remove_player(session.player_id, reason="RESIGN")
+
+        if was_game_over:
+            if res["remaining"] < 2:
+                self._cleanup_room(room_id)
             else:
-                if len(connected_others) == 0:
-                    self._cancel_turn_watchdog(room)
-                    self.rooms.pop(room_id, None)
+                await self._try_start_voted_next_round(room)
+                if room_id in self.rooms:
                     self._save_state_atomic()
-                    return
+            return
+
+        if res["finished"]:
+            if res["remaining"] == 1:
+                await self._on_round_finished(room, force_close=True)
+            else:
+                self._cleanup_room(room_id)
+        else:
             self._save_state_atomic()
+            await self._broadcast_state(room)
+            self._reset_turn_watchdog(room)
 
     async def _start_room(self, room: GameRoom) -> None:
         room.started = True
@@ -355,6 +397,10 @@ class RoomManager:
             raise ValueError("Nu esti intr-un joc activ.")
         eng = room.engine
         pid = session.player_id
+
+        if msg_type == "RESIGN":
+            await self._handle_leave_room(session)
+            return
 
         if msg_type == "DRAW_DECK":
             eng.draw_from_deck(pid)
@@ -381,10 +427,6 @@ class RoomManager:
                     raise replace_err
         elif msg_type == "DISCARD":
             eng.discard_tile(pid, int(payload.get("tile_id", -1)))
-        elif msg_type == "RESIGN":
-            others = [p for p in eng.players if p.player_id != pid and p.connected]
-            winner_id = others[0].player_id if len(others) == 1 else None
-            eng._finish_round(winner_id=winner_id, reason="RESIGN")
 
         if eng.game_over:
             await self._on_round_finished(room)
@@ -393,25 +435,47 @@ class RoomManager:
             await self._broadcast_state(room)
             self._reset_turn_watchdog(room)
 
-    async def _handle_next_round(self, session: PlayerSession) -> None:
-        room = self.rooms.get(session.room_id or "")
-        if not room or not room.engine or not room.engine.game_over:
-            return
-        if room.scoring_mode != "CUMULATIVE":
-            raise ValueError("Camera este in modul o singura runda.")
-        room.next_round_votes.add(session.player_id)
-        connected_ids = {p.player_id for p in room.engine.players if p.connected}
-        if connected_ids and connected_ids.issubset(room.next_round_votes):
+    async def _try_start_voted_next_round(self, room: GameRoom) -> bool:
+        if not room.engine or not room.engine.game_over:
+            return False
+        active = room.engine.active_players()
+        if len(active) < 2:
+            self._cleanup_room(room.room_id)
+            return False
+        connected_active_ids = {p.player_id for p in active if p.connected}
+        if connected_active_ids and connected_active_ids.issubset(room.next_round_votes):
             room.next_round_votes.clear()
+            kept_ids = set(room.engine.prune_abandoned_players())
+            room.lobby_players = [(pid, nick) for pid, nick in room.lobby_players if pid in kept_ids]
+            if room.lobby_players and room.host_id not in kept_ids:
+                room.host_id = room.lobby_players[0][0]
             room.engine.start_new_round()
             self._save_state_atomic()
             await self._broadcast_state(room)
             self._reset_turn_watchdog(room)
-        else:
-            self._save_state_atomic()
-            await self._broadcast_room(room, "NEXT_ROUND_STATUS", {"ready_count": len(room.next_round_votes), "needed": len(connected_ids)})
+            return True
+        return False
 
-    async def _on_round_finished(self, room: GameRoom) -> None:
+    async def _handle_next_round(self, session: PlayerSession) -> None:
+        room = self.rooms.get(session.room_id or "")
+        if not room or not room.engine:
+            raise ValueError("Adversarul a parasit camera. Apasa IESIRE pentru un joc nou.")
+        if not room.engine.game_over:
+            return
+        if room.scoring_mode != "CUMULATIVE":
+            raise ValueError("Camera este in modul o singura runda.")
+        active = room.engine.active_players()
+        if len(active) < 2:
+            self._cleanup_room(room.room_id)
+            raise ValueError("Nu mai sunt suficienti jucatori activi. Apasa IESIRE pentru un joc nou.")
+        room.next_round_votes.add(session.player_id)
+        started = await self._try_start_voted_next_round(room)
+        if not started and room.room_id in self.rooms:
+            connected_active_ids = {p.player_id for p in room.engine.active_players() if p.connected}
+            self._save_state_atomic()
+            await self._broadcast_room(room, "NEXT_ROUND_STATUS", {"ready_count": len(room.next_round_votes), "needed": len(connected_active_ids)})
+
+    async def _on_round_finished(self, room: GameRoom, force_close: bool = False) -> None:
         self._cancel_turn_watchdog(room)
         eng = room.engine
         if not eng:
@@ -435,13 +499,10 @@ class RoomManager:
                 "leaderboard": self.leaderboard.get_top(10),
             },
         )
-        if eng.scoring_mode == "SINGLE":
-            for pid, _ in room.lobby_players:
-                s = self.sessions.get(pid)
-                if s and s.room_id == room.room_id:
-                    s.room_id = None
-            self.rooms.pop(room.room_id, None)
-        self._save_state_atomic()
+        if force_close or eng.scoring_mode == "SINGLE" or len(eng.active_players()) < 2:
+            self._cleanup_room(room.room_id)
+        else:
+            self._save_state_atomic()
 
     def _cancel_turn_watchdog(self, room: GameRoom) -> None:
         if room.turn_task and not room.turn_task.done():
@@ -460,10 +521,17 @@ class RoomManager:
         eng = room.engine
         if not eng or eng.game_over:
             return
-        if not any(p.connected for p in eng.players):
+        active_connected = [p for p in eng.active_players() if p.connected]
+        if not active_connected:
             room.turn_task = None
             return
         current = eng.players[eng.current_turn_idx]
+        if current.abandoned:
+            eng._advance_to_next_active_turn()
+            self._save_state_atomic()
+            await self._broadcast_state(room)
+            self._reset_turn_watchdog(room)
+            return
         if eng.must_use_tile_id is not None:
             try:
                 eng.cancel_break(current.player_id)
@@ -479,7 +547,7 @@ class RoomManager:
                 await self._on_round_finished(room)
                 return
             await asyncio.sleep(1.5)
-        if not eng.game_over and current.hand:
+        if not eng.game_over and current.hand and not current.abandoned:
             eng.discard_tile(current.player_id, current.hand[-1].id)
             if eng.game_over:
                 await self._on_round_finished(room)
@@ -502,6 +570,8 @@ class RoomManager:
         if not room.engine:
             return
         for p in room.engine.players:
+            if p.abandoned:
+                continue
             s = self.sessions.get(p.player_id)
             if s and s.ws:
                 await self._send(s.ws, "STATE_UPDATE", room.engine.serialize_for_player(p.player_id))
