@@ -212,6 +212,100 @@ def validate_meld(tiles: List[Tile]) -> Tuple[Optional[str], int, List[Tile]]:
     return None, 0, []
 
 
+def resolve_run_positions(tiles: List[Tile]) -> Optional[Tuple[str, Dict[int, Tile]]]:
+    """Determina culoarea si pozitia numerica exacta (1..14) a fiecarei piese dintr-o suita existenta."""
+    if not tiles or len(tiles) > 13:
+        return None
+    normals = [(idx, t) for idx, t in enumerate(tiles) if not t.is_joker]
+    if not normals:
+        return None
+    color = normals[0][1].color
+    if any(t.color != color for _, t in normals):
+        return None
+
+    for ace_high in (False, True):
+        min_limit = 2 if ace_high else 1
+        max_limit = 14 if ace_high else 13
+        starts = {
+            (14 if (ace_high and t.value == 1) else t.value) - idx
+            for idx, t in normals
+        }
+        if len(starts) != 1:
+            continue
+        start_v = next(iter(starts))
+        end_v = start_v + len(tiles) - 1
+        if start_v < min_limit or end_v > max_limit:
+            continue
+        return color, {start_v + idx: t for idx, t in enumerate(tiles)}
+    return None
+
+
+def layoff_onto_run(target_tiles: List[Tile], add_tiles: List[Tile]) -> Optional[List[Tile]]:
+    """Lipeste piese la o suita existenta pastrand pozitia exacta a pieselor si a Jokerilor de pe masa."""
+    if not add_tiles or len(target_tiles) + len(add_tiles) > 13:
+        return None
+    resolved = resolve_run_positions(target_tiles)
+    if not resolved:
+        return None
+    color, existing_map = resolved
+    add_normals = [t for t in add_tiles if not t.is_joker]
+    add_jokers = [t for t in add_tiles if t.is_joker]
+    if any(t.color != color for t in add_normals):
+        return None
+
+    ace_modes: List[bool] = []
+    if 1 in existing_map:
+        ace_modes = [False]
+    elif 14 in existing_map:
+        ace_modes = [True]
+    else:
+        ace_modes = [False, True]
+
+    for ace_high in ace_modes:
+        min_limit = 2 if ace_high else 1
+        max_limit = 14 if ace_high else 13
+        if any(v < min_limit or v > max_limit for v in existing_map):
+            continue
+        placed: Dict[int, Tile] = dict(existing_map)
+        conflict = False
+        for t in add_normals:
+            v = 14 if (ace_high and t.value == 1) else t.value
+            if v < min_limit or v > max_limit or v in placed:
+                conflict = True
+                break
+            placed[v] = t
+        if conflict:
+            continue
+
+        min_v, max_v = min(placed), max(placed)
+        gaps = [v for v in range(min_v, max_v + 1) if v not in placed]
+        if len(gaps) > len(add_jokers):
+            continue
+
+        j_idx = 0
+        for g in gaps:
+            placed[g] = add_jokers[j_idx]
+            j_idx += 1
+
+        extra = len(add_jokers) - j_idx
+        right_add = min(extra, max_limit - max_v)
+        left_add = extra - right_add
+        start_v = min_v - left_add
+        end_v = max_v + right_add
+        if start_v < min_limit or end_v > max_limit:
+            continue
+
+        for v in range(max_v + 1, end_v + 1):
+            placed[v] = add_jokers[j_idx]
+            j_idx += 1
+        for v in range(min_v - 1, start_v - 1, -1):
+            placed[v] = add_jokers[j_idx]
+            j_idx += 1
+
+        return [placed[v] for v in range(start_v, end_v + 1)]
+    return None
+
+
 class RummyGameEngine:
     def __init__(
         self,
@@ -654,10 +748,16 @@ class RummyGameEngine:
         if not target:
             raise ValueError("Formatia tinta nu exista pe masa.")
         add_tiles = self._extract_tiles(player, tile_ids)
-        combined = target.tiles + add_tiles
-        mtype, _, ordered = validate_meld(combined)
-        if mtype != target.meld_type:
-            raise ValueError("Piesele nu se pot lipi valid la aceasta formatie.")
+
+        if target.meld_type == "RUN":
+            ordered = layoff_onto_run(target.tiles, add_tiles)
+            if ordered is None:
+                raise ValueError("Piesele nu se pot lipi valid la aceasta suita.")
+        else:
+            ok_set, _, ordered = validate_set(target.tiles + add_tiles)
+            if not ok_set:
+                raise ValueError("Piesele nu se pot lipi valid la aceasta formatie.")
+
         self._add_table_score(player, add_tiles)
 
         remove_set = set(tile_ids)
@@ -683,25 +783,52 @@ class RummyGameEngine:
         jokers = [t for t in target.tiles if t.is_joker]
         if not jokers:
             raise ValueError("Aceasta formatie nu contine niciun Joker.")
-        unlocked_jokers = [t for t in jokers if t.id not in self.locked_joker_ids]
-        if not unlocked_jokers:
-            raise ValueError("Acest Joker a fost deja schimbat o data si este blocat.")
         replacement = self._extract_tiles(player, [tile_id])[0]
         if replacement.is_joker:
             raise ValueError("Nu poti inlocui un Joker cu alt Joker.")
 
         chosen_joker: Optional[Tile] = None
         chosen_ordered: Optional[List[Tile]] = None
-        for jk in unlocked_jokers:
-            candidate = [replacement if t.id == jk.id else t for t in target.tiles]
-            mtype, _, ordered = validate_meld(candidate)
-            if mtype == target.meld_type:
-                chosen_joker = jk
-                chosen_ordered = ordered
-                break
 
-        if not chosen_joker or chosen_ordered is None:
-            raise ValueError("Piesa selectata nu poate inlocui Jokerul din aceasta formatie.")
+        if target.meld_type == "RUN":
+            resolved = resolve_run_positions(target.tiles)
+            if not resolved:
+                raise ValueError("Suita invalida pe masa.")
+            run_color, pos_map = resolved
+            if replacement.color != run_color:
+                raise ValueError("Piesa selectata nu are culoarea suitei.")
+
+            matched_joker: Optional[Tile] = None
+            for v, t in pos_map.items():
+                if not t.is_joker:
+                    continue
+                expected_val = 1 if v == 14 else v
+                if replacement.value == expected_val:
+                    matched_joker = t
+                    break
+
+            if matched_joker is None:
+                raise ValueError("In suita, Jokerul poate fi inlocuit doar cu numarul exact pe care il tine.")
+            if matched_joker.id in self.locked_joker_ids:
+                raise ValueError("Acest Joker a fost deja schimbat o data si este blocat.")
+
+            chosen_joker = matched_joker
+            chosen_ordered = [replacement if t.id == matched_joker.id else t for t in target.tiles]
+        else:
+            # Formatie (SET): in 33* se lipeste piesa (nu se schimba Jokerul);
+            # Jokerul poate fi schimbat doar ca al patrulea numar intr-o formatie 333*.
+            normals = [t for t in target.tiles if not t.is_joker]
+            if len(target.tiles) != 4 or len(normals) != 3 or len(jokers) != 1:
+                raise ValueError("In formatiile de 3 piese (33*) Jokerul nu poate fi schimbat — doar ca al patrulea numar din 333*.")
+            jk = jokers[0]
+            if jk.id in self.locked_joker_ids:
+                raise ValueError("Acest Joker a fost deja schimbat o data si este blocat.")
+            candidate = [replacement if t.id == jk.id else t for t in target.tiles]
+            ok_set, _, ordered = validate_set(candidate)
+            if not ok_set:
+                raise ValueError("Piesa selectata nu poate inlocui Jokerul din aceasta formatie.")
+            chosen_joker = jk
+            chosen_ordered = ordered
 
         self._add_table_score(player, [replacement])
         self.locked_joker_ids.add(chosen_joker.id)
